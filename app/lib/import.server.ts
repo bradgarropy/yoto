@@ -7,6 +7,7 @@ import {
     type Import,
     type ImportSuccess,
 } from "~/lib/import"
+import {ImportFailure} from "~/lib/import-failure.server"
 import {
     createChapter,
     getImportProgressSummary,
@@ -25,6 +26,8 @@ import {
     uploadTrack,
 } from "~/lib/sandbox.server"
 import type {YouTubeVideo} from "~/lib/youtube.server"
+
+import {recordAttempt} from "./import-attempt.server"
 
 type YotoContent = {
     activity: string
@@ -78,6 +81,7 @@ type TranscodedTrack = {
 }
 
 type AudioLogContext = {
+    trackIndex: number
     importId: string
     cardId: string
     trackId: string
@@ -257,7 +261,12 @@ async function uploadAudio(
             bytes: track.byteLength,
         })
 
-        await uploadTrack(env, sandboxId, track, uploadInfo.uploadUrl)
+        const url = uploadInfo.uploadUrl
+        await recordAttempt(
+            "upload",
+            () => uploadTrack(env, sandboxId, track, url),
+            context.trackIndex,
+        )
 
         logger.info({
             message: "yoto.audio.upload.completed",
@@ -360,6 +369,7 @@ async function transcodeTrack(
     const context = {
         importId,
         cardId,
+        trackIndex: index,
         trackId: track.id,
         trackTitle: track.title,
     }
@@ -453,6 +463,7 @@ async function prepareSourceTracks(
     video: YouTubeVideo,
     tracks: PlannedTrack[],
     workId: string,
+    sourceIndex: number,
 ): Promise<PreparedTrack[]> {
     const preparedTracks = await prepareTracks(
         env,
@@ -460,6 +471,7 @@ async function prepareSourceTracks(
         video,
         tracks.map(({track}) => track),
         workId,
+        sourceIndex,
     )
 
     if (preparedTracks.length !== tracks.length) {
@@ -495,9 +507,12 @@ async function processPreparedTrack(
                 importId: cardImport.id,
                 cardId: cardImport.cardId,
                 trackId: track.id,
+                trackIndex: index,
                 trackTitle: track.title,
             }),
         )
+    } catch {
+        throw new ImportFailure("yoto_upload_failed")
     } finally {
         await removeTrack(env, sandboxId, audioFile)
     }
@@ -552,21 +567,23 @@ async function processAudio(
 
     let cacheHitCount = 0
     const preparationStartedAt = Date.now()
-    const preparationPromises = sourcePlans.map(({video, tracks, workId}) =>
-        prepareLimit(async () => {
-            const preparedTracks = await prepareSourceTracks(
-                env,
-                sandboxId,
-                video,
-                tracks,
-                workId,
-            )
-            tracks.forEach(({index}) => {
-                trackProgress[index].prepared = true
-            })
-            await reportProgress()
-            return preparedTracks
-        }),
+    const preparationPromises = sourcePlans.map(
+        ({video, tracks, workId}, sourceIndex) =>
+            prepareLimit(async () => {
+                const preparedTracks = await prepareSourceTracks(
+                    env,
+                    sandboxId,
+                    video,
+                    tracks,
+                    workId,
+                    sourceIndex,
+                )
+                tracks.forEach(({index}) => {
+                    trackProgress[index].prepared = true
+                })
+                await reportProgress()
+                return preparedTracks
+            }),
     )
     const preparationSummary = Promise.allSettled(preparationPromises).then(
         results => {

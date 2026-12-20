@@ -3,6 +3,8 @@ import {afterEach, beforeEach, describe, expect, it, vi} from "vitest"
 
 import {createMockEnv} from "~/tests/mocks"
 
+import {currentAttempt} from "./import-attempt.server"
+
 const mockGetPlaylistInfo = vi.fn()
 const mockPrepareTracks = vi.fn()
 const mockRemoveTrack = vi.fn()
@@ -295,13 +297,19 @@ describe("processAudio", () => {
             uploadUrl: "https://uploads.example.com/audio",
         })
 
-        const result = await processAudio(
-            sdk,
-            mockEnv,
-            cardImport,
-            video.videos,
+        const result = await currentAttempt.run(
+            {importId: cardImport.id, attempt: 2, build: null},
+            () => processAudio(sdk, mockEnv, cardImport, video.videos),
         )
-
+        expect(console.info).toHaveBeenCalledWith(
+            expect.objectContaining({
+                event: "import.attempt",
+                stage: "upload",
+                itemIndex: 0,
+                attempt: 2,
+                outcome: "success",
+            }),
+        )
         expect(mockUploadTrack).toHaveBeenCalledWith(
             mockEnv,
             sandboxId,
@@ -429,6 +437,7 @@ describe("processAudio", () => {
             videoWithChapters,
             chapterTracks,
             "video-1-0",
+            0,
         )
         expect(mockUploadTrack).toHaveBeenCalledTimes(2)
         expect(result.map(track => track.track)).toEqual(chapterTracks)
@@ -450,6 +459,7 @@ describe("processAudio", () => {
             sourceTrack,
             [audioTrack],
             "video-1-0",
+            0,
         )
         expect(mockPrepareTracks).toHaveBeenNthCalledWith(
             2,
@@ -458,6 +468,7 @@ describe("processAudio", () => {
             sourceTrack,
             [audioTrack],
             "video-1-1",
+            1,
         )
     })
 
@@ -471,7 +482,7 @@ describe("processAudio", () => {
 
         await expect(
             processAudio(sdk, mockEnv, cardImport, video.videos),
-        ).rejects.toThrow("Upload failed")
+        ).rejects.toMatchObject({name: "yoto_upload_failed"})
 
         expect(mockRemoveTrack).toHaveBeenCalledWith(
             mockEnv,

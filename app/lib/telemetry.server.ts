@@ -1,5 +1,9 @@
 import {logger} from "~/lib/logger.server"
 
+import type {AttemptStage} from "./import-attempt.server"
+import type {ImportFailureReason} from "./import-failure.server"
+import type {SandboxBuild} from "./sandbox-build.server"
+
 const EVENT = {
     AUTH: {
         LOGIN: {
@@ -18,6 +22,7 @@ const EVENT = {
         },
     },
     IMPORT: {
+        ATTEMPT: "import.attempt",
         STARTED: "import.started",
         COMPLETED: "import.completed",
         FAILED: "import.failed",
@@ -101,7 +106,7 @@ type ImportFailurePayload = ImportPayload & {
         | "process_audio"
         | "update_card"
     errorName: string
-    errorMessage?: string
+    build: SandboxBuild | null
     durationMs?: number
 } & (
         | {
@@ -110,7 +115,7 @@ type ImportFailurePayload = ImportPayload & {
               incomingTrackCount: number
           }
         | {
-              reason: "workflow_creation_failed" | "workflow_step_failed"
+              reason: Exclude<ImportFailureReason, "card_capacity_exceeded">
           }
     )
 
@@ -173,9 +178,20 @@ type TelemetryPayloads = {
     [EVENT.AUTH.REFRESH.FAILED]: AuthFailurePayload & {
         trigger: RefreshTrigger
     }
+    [EVENT.IMPORT.ATTEMPT]: DurationPayload & {
+        importId: string
+        build: SandboxBuild | null
+        attempt: number
+        stage: AttemptStage
+        itemIndex?: number
+    } & (
+            | {outcome: "success"}
+            | {outcome: "failure"; reason: ImportFailureReason}
+        )
     [EVENT.IMPORT.STARTED]: ImportPayload
     [EVENT.IMPORT.COMPLETED]: ImportPayload &
         DurationPayload & {
+            build: SandboxBuild | null
             sourceTrackCount: number
             sourceDurationSeconds: number
             added: number

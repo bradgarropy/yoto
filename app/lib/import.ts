@@ -40,10 +40,12 @@ type ImportWorkflowResult = {
 
 type ImportSuccess = Extract<ImportResult, {status: "success"}>
 
+export const YOUTUBE_CHALLENGE = "YouTubeChallengeError"
+
 type ImportStreamEvent =
     | ({type: "progress"} & ImportProgress)
     | ({type: "complete"; success: true} & Omit<ImportSuccess, "status">)
-    | {type: "error"; error: string}
+    | {type: "error"; error: string; code?: typeof YOUTUBE_CHALLENGE}
 
 function getImportSandboxId(cardImport: Import): string {
     return `import-${cardImport.id}`

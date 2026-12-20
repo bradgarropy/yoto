@@ -9,6 +9,7 @@ import {
     getImportSandboxId,
     type ImportWorkflowParams,
     type ImportWorkflowResult,
+    YOUTUBE_CHALLENGE,
 } from "~/lib/import"
 import {
     CardCapacityError,
@@ -17,9 +18,12 @@ import {
     processAudio,
     updateCard,
 } from "~/lib/import.server"
+import {currentAttempt, recordAttempt} from "~/lib/import-attempt.server"
 import {readImportCredential} from "~/lib/import-credential.server"
+import {failureMessages, failureReason} from "~/lib/import-failure.server"
 import {logger} from "~/lib/logger.server"
 import {destroySandbox} from "~/lib/sandbox.server"
+import {readSandboxBuild} from "~/lib/sandbox-build.server"
 import {EVENT, telemetry} from "~/lib/telemetry.server"
 import {getCanonicalYouTubeUrl, getYouTubeUrlType} from "~/lib/youtube"
 
@@ -83,6 +87,22 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
             })
         }
 
+        // Checkpoint once so workflow replays retain the same build attribution.
+        const build = await step
+            .do(
+                "read sandbox build",
+                {retries: {limit: 0, delay: 0}, timeout: "30 seconds"},
+                () => readSandboxBuild(this.env, sandboxId),
+            )
+            .catch(() => null)
+        const trackStep =
+            <T>(operation: () => Promise<T>) =>
+            ({attempt}: {attempt: number}) =>
+                currentAttempt.run(
+                    {importId: cardImport.id, build, attempt},
+                    () => recordAttempt(stage, operation),
+                )
+
         try {
             stage = "inspect_video"
             const tracks = await step.do(
@@ -95,7 +115,9 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                     },
                     timeout: "5 minutes",
                 },
-                () => inspectVideo(this.env, cardImport, reportProgress),
+                trackStep(() =>
+                    inspectVideo(this.env, cardImport, reportProgress),
+                ),
             )
             const chapterSplitUnavailable =
                 cardImport.splitByChapters &&
@@ -112,10 +134,10 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                     retries: {limit: 0, delay: 0},
                     timeout: "1 minute",
                 },
-                async () => {
+                trackStep(async () => {
                     const sdk = await getSdk()
                     await checkCardCapacity(sdk, cardImport, tracks)
-                },
+                }),
             )
 
             stage = "process_audio"
@@ -129,7 +151,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                     },
                     timeout: "30 minutes",
                 },
-                async () => {
+                trackStep(async () => {
                     const sdk = await getSdk()
                     return processAudio(
                         sdk,
@@ -138,7 +160,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                         tracks,
                         reportProgress,
                     )
-                },
+                }),
             )
 
             stage = "update_card"
@@ -148,7 +170,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                     retries: {limit: 0, delay: 0},
                     timeout: "5 minutes",
                 },
-                async () => {
+                trackStep(async () => {
                     const sdk = await getSdk()
                     return updateCard(
                         sdk,
@@ -156,7 +178,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                         transcodedTracks,
                         reportProgress,
                     )
-                },
+                }),
             )
 
             const completedResult = chapterSplitUnavailable
@@ -169,6 +191,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
 
             await progress.reportComplete(completedResult)
             telemetry.info(EVENT.IMPORT.COMPLETED, {
+                build,
                 ...telemetryContext,
                 durationMs: Date.now() - startedAt,
                 sourceTrackCount: tracks.length,
@@ -183,16 +206,23 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 ...completedResult,
             }
         } catch (error) {
+            const reason = failureReason(
+                error instanceof Error ? error.name : "",
+            )
             const message =
-                error instanceof Error
+                error instanceof CardCapacityError
                     ? error.message
-                    : "Import failed unexpectedly"
-            await progress.reportError(message)
+                    : failureMessages[reason]
+            if (error instanceof Error && error.name === YOUTUBE_CHALLENGE) {
+                await progress.reportError(message, YOUTUBE_CHALLENGE)
+            } else {
+                await progress.reportError(message)
+            }
             const failureContext = {
                 ...telemetryContext,
                 stage,
                 errorName: error instanceof Error ? error.name : "UnknownError",
-                errorMessage: message,
+                build,
                 durationMs: Date.now() - startedAt,
             }
 
@@ -206,7 +236,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
             } else {
                 telemetry.error(EVENT.IMPORT.FAILED, {
                     ...failureContext,
-                    reason: "workflow_step_failed",
+                    reason,
                 })
             }
             throw error

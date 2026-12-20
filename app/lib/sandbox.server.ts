@@ -5,11 +5,14 @@ import {getSandbox} from "@cloudflare/sandbox"
 import shellEscape from "shell-escape"
 
 import type {AudioTrack} from "./import"
+import {recordAttempt} from "./import-attempt.server"
+import {ImportFailure} from "./import-failure.server"
 import {logger} from "./logger.server"
-import type {
-    YouTubeChapter,
-    YouTubePlaylistInfo,
-    YouTubeVideo,
+import {
+    YouTubeChallengeError,
+    type YouTubeChapter,
+    type YouTubePlaylistInfo,
+    type YouTubeVideo,
 } from "./youtube.server"
 
 type DownloadedAudio = {
@@ -119,6 +122,36 @@ function parseVideoInfo(value: string): YouTubeVideo {
     }
 }
 
+async function runExtractor(
+    command: Promise<{success: boolean; stdout: string; stderr: string}>,
+    failure: string,
+) {
+    const result = await Promise.resolve(command).catch(error => ({
+        rejected: true,
+        success: false,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+    }))
+    if (result.success) return result
+
+    if (
+        /sign in to confirm you(?:['’]re| are) not a bot/i.test(result.stderr)
+    ) {
+        throw new YouTubeChallengeError()
+    }
+    if (/requested format is not available/i.test(result.stderr))
+        throw new ImportFailure("youtube_format_unavailable")
+    if (
+        /video unavailable|private video|video is unavailable/i.test(
+            result.stderr,
+        )
+    )
+        throw new ImportFailure("youtube_video_unavailable")
+    if ("rejected" in result) throw new ImportFailure("sandbox_failed")
+    // Extractor diagnostics can include authentication instructions and URLs.
+    throw new Error(failure)
+}
+
 // Get playlist/video info from YouTube via sandbox
 async function getPlaylistInfo(
     env: Env,
@@ -129,7 +162,7 @@ async function getPlaylistInfo(
 
     // Validate URL before processing
     if (!isYoutubeUrl(url)) {
-        throw new Error("Invalid YouTube URL")
+        throw new ImportFailure("youtube_invalid_url")
     }
 
     const sandbox = getSandbox(env.SANDBOX, sandboxId)
@@ -139,13 +172,12 @@ async function getPlaylistInfo(
     const isPlaylist = url.includes("list=")
 
     if (isPlaylist) {
-        const result = await sandbox.exec(
-            `yt-dlp --no-check-certificates --flat-playlist --print "%(playlist_id)s\t%(playlist_title)s\t%(id)s\t%(title)s\t%(duration)s" ${escapedUrl}`,
+        const result = await runExtractor(
+            sandbox.exec(
+                `yt-dlp --no-check-certificates --flat-playlist --print "%(playlist_id)s\t%(playlist_title)s\t%(id)s\t%(title)s\t%(duration)s" ${escapedUrl}`,
+            ),
+            "Failed to get playlist info",
         )
-
-        if (!result.success) {
-            throw new Error(`Failed to get playlist info: ${result.stderr}`)
-        }
 
         const lines = result.stdout.trim().split("\n").filter(Boolean)
         if (lines.length === 0) {
@@ -175,14 +207,13 @@ async function getPlaylistInfo(
 
         return {id: playlistId, title: playlistTitle, videos}
     } else {
-        const result = await sandbox.exec(
-            `yt-dlp --no-check-certificates --dump-single-json ` +
-                `--skip-download --no-playlist ${escapedUrl}`,
+        const result = await runExtractor(
+            sandbox.exec(
+                `yt-dlp --no-check-certificates --dump-single-json ` +
+                    `--skip-download --no-playlist ${escapedUrl}`,
+            ),
+            "Failed to get video info",
         )
-
-        if (!result.success) {
-            throw new Error(`Failed to get video info: ${result.stderr}`)
-        }
 
         const output = result.stdout.trim()
         if (!output) {
@@ -213,6 +244,7 @@ async function downloadVideo(
     sandboxId: string,
     video: YouTubeVideo,
     workId = video.id,
+    sourceIndex?: number,
 ): Promise<DownloadedAudio> {
     const startedAt = Date.now()
     const sandbox = getSandbox(env.SANDBOX, sandboxId)
@@ -229,17 +261,19 @@ async function downloadVideo(
     await removePartialDownload()
 
     try {
-        const downloadResult = await sandbox.exec(
-            `yt-dlp --no-check-certificates ` +
-                `--format 'bestaudio[ext=m4a]' ` +
-                `-o ${escapedPath} ${input}`,
+        await recordAttempt(
+            "download",
+            () =>
+                runExtractor(
+                    sandbox.exec(
+                        `yt-dlp --no-check-certificates ` +
+                            `--format 'bestaudio[ext=m4a]' ` +
+                            `-o ${escapedPath} ${input}`,
+                    ),
+                    "Failed to download audio from YouTube",
+                ),
+            sourceIndex,
         )
-
-        if (!downloadResult.success) {
-            throw new Error(
-                `Failed to download ${video.title}: ${downloadResult.stderr}`,
-            )
-        }
 
         logger.info({
             message: "youtube.audio.download.completed",
@@ -251,7 +285,7 @@ async function downloadVideo(
 
         return {path, filename, contentType}
     } catch (error) {
-        await removePartialDownload()
+        await Promise.allSettled([removePartialDownload()])
         throw error
     }
 }
@@ -370,21 +404,24 @@ function validatePreparedAudio(
     const isTooLong = durationSeconds > MAX_TRACK_DURATION_SECONDS
 
     if (isTooLarge && isTooLong) {
-        throw new Error(
+        throw new ImportFailure(
+            "audio_duration_exceeded",
             `${title} is too long and too large for Yoto. ` +
                 `Tracks must be 60 minutes or shorter and 100 MB or smaller.`,
         )
     }
 
     if (isTooLong) {
-        throw new Error(
+        throw new ImportFailure(
+            "audio_duration_exceeded",
             `${title} is too long for Yoto. ` +
                 `Tracks must be 60 minutes or shorter.`,
         )
     }
 
     if (isTooLarge) {
-        throw new Error(
+        throw new ImportFailure(
+            "audio_size_exceeded",
             `${title} is too large for Yoto. ` +
                 `Tracks must be 100 MB or smaller.`,
         )
@@ -515,18 +552,26 @@ async function prepareTrack(
     sandboxId: string,
     track: YouTubeVideo,
     workId = track.id,
+    sourceIndex?: number,
 ): Promise<Track> {
     if (
         track.duration !== undefined &&
         track.duration > MAX_TRACK_DURATION_SECONDS
     ) {
-        throw new Error(
+        throw new ImportFailure(
+            "audio_duration_exceeded",
             `${track.title} is too long for Yoto. ` +
                 `Tracks must be 60 minutes or shorter.`,
         )
     }
 
-    const audio = await downloadVideo(env, sandboxId, track, workId)
+    const audio = await downloadVideo(
+        env,
+        sandboxId,
+        track,
+        workId,
+        sourceIndex,
+    )
     return prepareAudio(env, sandboxId, audio, track.title)
 }
 
@@ -537,6 +582,7 @@ async function prepareTracks(
     video: YouTubeVideo,
     tracks: AudioTrack[],
     workId?: string,
+    sourceIndex?: number,
 ): Promise<Track[]> {
     if (tracks.length === 0) return []
 
@@ -554,7 +600,7 @@ async function prepareTracks(
                 `Multiple whole tracks requested for ${video.title}`,
             )
         }
-        return [await prepareTrack(env, sandboxId, video, workId)]
+        return [await prepareTrack(env, sandboxId, video, workId, sourceIndex)]
     }
 
     if (segmentedTracks.length !== tracks.length) {
@@ -565,7 +611,7 @@ async function prepareTracks(
     let chapterAudio: DownloadedAudio[] = []
 
     try {
-        source = await downloadVideo(env, sandboxId, video, workId)
+        source = await downloadVideo(env, sandboxId, video, workId, sourceIndex)
         chapterAudio = await splitAudio(env, sandboxId, source, tracks, workId)
 
         const preparedTracks = await prepareAudioBatch(
@@ -618,9 +664,7 @@ async function uploadTrack(
     )
 
     if (!uploadResult.success) {
-        throw new Error(
-            `Failed to upload ${track.filename}: ${uploadResult.stderr}`,
-        )
+        throw new ImportFailure("yoto_upload_failed")
     }
 }
 

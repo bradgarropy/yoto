@@ -2,8 +2,20 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {ImportWorkflowParams} from "~/lib/import"
 import {EVENT} from "~/lib/telemetry.server"
+import {YouTubeChallengeError} from "~/lib/youtube.server"
 import {createMockEnv} from "~/tests/mocks"
 
+const build = {
+    buildId: "c9855761-4458-40ab-89fd-3dd71cc6c938",
+    ytDlpVersion: "2026.12.14",
+    denoVersion: "2.9.9",
+    ffmpegVersion: "N-123",
+    sandboxVersion: "0.10.3-python",
+}
+const mockReadBuild = vi.fn()
+vi.mock("~/lib/sandbox-build.server", () => ({
+    readSandboxBuild: () => mockReadBuild(),
+}))
 const mockDestroySandbox = vi.fn()
 const mockCheckCardCapacity = vi.fn()
 const mockGetProgress = vi.fn()
@@ -104,12 +116,13 @@ const createWorkflow = () =>
 
 const createStep = () =>
     ({
-        do: vi.fn((_name, _config, callback) => callback()),
+        do: vi.fn((_name, _config, callback) => callback({attempt: 1})),
     }) as unknown as Parameters<ImportWorkflow["run"]>[1]
 
 describe("ImportWorkflow", () => {
     beforeEach(() => {
         vi.clearAllMocks()
+        mockReadBuild.mockResolvedValue(build)
         vi.spyOn(console, "debug").mockImplementation(() => {})
         vi.spyOn(console, "info").mockImplementation(() => {})
         vi.spyOn(console, "warn").mockImplementation(() => {})
@@ -129,6 +142,47 @@ describe("ImportWorkflow", () => {
         mockUpdateCard.mockResolvedValue(importResult)
     })
 
+    it("records failed and recovered workflow attempts separately without diagnostics", async () => {
+        const step = createStep()
+        const challenge = new YouTubeChallengeError()
+        mockInspectVideo.mockRejectedValueOnce(challenge)
+        vi.mocked(step.do)
+            .mockImplementationOnce((_n, _c, callback) =>
+                callback({attempt: 1}),
+            )
+            .mockImplementationOnce(async (_n, _c, callback) => {
+                await expect(callback({attempt: 1})).rejects.toBe(challenge)
+                return callback({attempt: 2})
+            })
+        await ImportWorkflow.prototype.run.call(
+            createWorkflow(),
+            createEvent(),
+            step,
+        )
+        const fields = {
+            event: EVENT.IMPORT.ATTEMPT,
+            importId: cardImport.id,
+            stage: "inspect_video",
+            build,
+            durationMs: expect.any(Number),
+        }
+        expect(console.warn).toHaveBeenCalledWith({
+            ...fields,
+            attempt: 1,
+            level: "warn",
+            outcome: "failure",
+            reason: "youtube_sign_in_required",
+        })
+        expect(console.info).toHaveBeenCalledWith({
+            ...fields,
+            attempt: 2,
+            level: "info",
+            outcome: "success",
+        })
+        expect(mockReportComplete).toHaveBeenCalledOnce()
+        expect(mockReportError).not.toHaveBeenCalled()
+    })
+
     it("runs and checkpoints each import phase", async () => {
         const step = createStep()
 
@@ -139,7 +193,7 @@ describe("ImportWorkflow", () => {
         )
 
         expect(step.do).toHaveBeenNthCalledWith(
-            1,
+            2,
             "inspect video",
             {
                 retries: {
@@ -152,7 +206,7 @@ describe("ImportWorkflow", () => {
             expect.any(Function),
         )
         expect(step.do).toHaveBeenNthCalledWith(
-            2,
+            3,
             "check card capacity",
             {
                 retries: {limit: 0, delay: 0},
@@ -161,7 +215,7 @@ describe("ImportWorkflow", () => {
             expect.any(Function),
         )
         expect(step.do).toHaveBeenNthCalledWith(
-            3,
+            4,
             "process audio",
             {
                 retries: {
@@ -174,7 +228,7 @@ describe("ImportWorkflow", () => {
             expect.any(Function),
         )
         expect(step.do).toHaveBeenNthCalledWith(
-            4,
+            5,
             "update card",
             {
                 retries: {limit: 0, delay: 0},
@@ -183,7 +237,7 @@ describe("ImportWorkflow", () => {
             expect.any(Function),
         )
         expect(step.do).toHaveBeenNthCalledWith(
-            5,
+            6,
             "cleanup sandbox",
             {
                 retries: {
@@ -249,6 +303,7 @@ describe("ImportWorkflow", () => {
                 skipped: 0,
                 chapterSplitUnavailable: false,
                 event: EVENT.IMPORT.COMPLETED,
+                build,
                 level: "info",
             }),
         )
@@ -297,6 +352,53 @@ describe("ImportWorkflow", () => {
         expect(result).toEqual({importId: cardImport.id, ...importResult})
     })
 
+    it.each(["inspect", "download"])(
+        "reports a %s challenge when the workflow exhausts its attempts",
+        async phase => {
+            const failure = new YouTubeChallengeError()
+            const operation =
+                phase === "inspect" ? mockInspectVideo : mockProcessAudio
+            operation.mockRejectedValueOnce(failure)
+            const step = createStep()
+            await expect(
+                ImportWorkflow.prototype.run.call(
+                    createWorkflow(),
+                    createEvent(),
+                    step,
+                ),
+            ).rejects.toBe(failure)
+            expect(console.error).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    event: EVENT.IMPORT.FAILED,
+                    reason: "youtube_sign_in_required",
+                    build,
+                }),
+            )
+            expect(operation).toHaveBeenCalledOnce()
+            expect(mockReportError).toHaveBeenCalledWith(
+                failure.message,
+                failure.name,
+            )
+            expect(mockUpdateCard).not.toHaveBeenCalled()
+            expect(mockDestroySandbox).toHaveBeenCalledOnce()
+        },
+    )
+
+    it("still completes if the build lookup times out", async () => {
+        mockReadBuild.mockRejectedValueOnce(new Error("timeout"))
+        await ImportWorkflow.prototype.run.call(
+            createWorkflow(),
+            createEvent(),
+            createStep(),
+        )
+        expect(console.info).toHaveBeenCalledWith(
+            expect.objectContaining({
+                event: EVENT.IMPORT.COMPLETED,
+                build: null,
+            }),
+        )
+    })
+
     it("reports a terminal error after a phase exhausts its retries", async () => {
         mockInspectVideo.mockRejectedValue(new Error("Containers unavailable"))
         const step = createStep()
@@ -310,7 +412,9 @@ describe("ImportWorkflow", () => {
         ).rejects.toThrow("Containers unavailable")
 
         expect(mockProcessAudio).not.toHaveBeenCalled()
-        expect(mockReportError).toHaveBeenCalledWith("Containers unavailable")
+        expect(mockReportError).toHaveBeenCalledWith(
+            "The import failed. Please try again later.",
+        )
         expect(console.error).toHaveBeenCalledWith(
             expect.objectContaining({
                 importId: cardImport.id,
@@ -319,9 +423,9 @@ describe("ImportWorkflow", () => {
                 sourceType: "video",
                 splitByChapters: false,
                 stage: "inspect_video",
-                reason: "workflow_step_failed",
+                reason: "unknown",
                 errorName: "Error",
-                errorMessage: "Containers unavailable",
+                build,
                 durationMs: expect.any(Number),
                 event: EVENT.IMPORT.FAILED,
                 level: "error",
