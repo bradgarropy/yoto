@@ -2,6 +2,7 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import {createMockEnv} from "~/tests/mocks"
 
+const mockGetFailureReason = vi.fn()
 const mockGetWorkflow = vi.fn()
 const mockIsAuthenticated = vi.fn()
 const mockStatus = vi.fn()
@@ -20,6 +21,9 @@ const importId = "2e4a3b9d-38af-4c55-924a-9d16cc556fb7"
 
 const createLoaderArgs = () => {
     const env = createMockEnv({
+        IMPORT_PROGRESS: {
+            getByName: () => ({getFailureReason: mockGetFailureReason}),
+        } as unknown as Env["IMPORT_PROGRESS"],
         IMPORT_WORKFLOW: {
             get: mockGetWorkflow,
         } as unknown as Env["IMPORT_WORKFLOW"],
@@ -58,6 +62,23 @@ describe("api/imports/:importId loader", () => {
 
         expect(response.status).toBe(401)
         expect(mockGetWorkflow).not.toHaveBeenCalled()
+    })
+
+    it("uses the persisted classification for a generic workflow error", async () => {
+        mockStatus.mockResolvedValue({
+            status: "errored",
+            error: {name: "Error", message: "secret"},
+        })
+        mockGetFailureReason.mockResolvedValueOnce({
+            reason: "youtube_sign_in_required",
+        })
+        const response = await loader(createLoaderArgs().args)
+        await expect(response.json()).resolves.toMatchObject({
+            error: {
+                name: "youtube_sign_in_required",
+                message: expect.stringContaining("YouTube asked for sign-in"),
+            },
+        })
     })
 
     it("redacts workflow diagnostics from status responses", async () => {

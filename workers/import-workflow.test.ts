@@ -18,6 +18,8 @@ vi.mock("~/lib/sandbox-build.server", () => ({
 }))
 const mockDestroySandbox = vi.fn()
 const mockCheckCardCapacity = vi.fn()
+const mockSaveFailureReason = vi.fn()
+const mockGetFailureReason = vi.fn()
 const mockGetProgress = vi.fn()
 const mockGetYotoSdk = vi.fn()
 const mockInspectVideo = vi.fn()
@@ -130,7 +132,11 @@ describe("ImportWorkflow", () => {
 
         mockDestroySandbox.mockResolvedValue(undefined)
         mockCheckCardCapacity.mockResolvedValue(undefined)
+        mockSaveFailureReason.mockResolvedValue(undefined)
+        mockGetFailureReason.mockResolvedValue(null)
         mockGetProgress.mockReturnValue({
+            saveFailureReason: mockSaveFailureReason,
+            getFailureReason: mockGetFailureReason,
             reportComplete: mockReportComplete,
             reportError: mockReportError,
             reportProgress: mockReportProgress,
@@ -179,8 +185,97 @@ describe("ImportWorkflow", () => {
             level: "info",
             outcome: "success",
         })
+        expect(mockSaveFailureReason).not.toHaveBeenCalled()
         expect(mockReportComplete).toHaveBeenCalledOnce()
         expect(mockReportError).not.toHaveBeenCalled()
+    })
+
+    it.each(["inspect_video", "process_audio"] as const)(
+        "recovers a serialized %s failure after all retries",
+        async stage => {
+            const original = new YouTubeChallengeError()
+            const serialized = new Error("opaque workflow error")
+            const operation =
+                stage === "inspect_video" ? mockInspectVideo : mockProcessAudio
+            operation.mockRejectedValue(original)
+            const step = createStep()
+            vi.mocked(step.do).mockImplementation(
+                async (name, config, callback) => {
+                    if (name !== stage.replace("_", " "))
+                        return callback({attempt: 1})
+                    for (
+                        let attempt = 1;
+                        attempt <= 1 + (config.retries?.limit ?? 0);
+                        attempt++
+                    ) {
+                        await expect(callback({attempt})).rejects.toBe(original)
+                        expect(mockSaveFailureReason).toHaveBeenCalledTimes(
+                            attempt === 4 ? 1 : 0,
+                        )
+                    }
+                    throw serialized
+                },
+            )
+            mockGetFailureReason.mockImplementation(
+                async () => mockSaveFailureReason.mock.calls[0]?.[1],
+            )
+            await expect(
+                ImportWorkflow.prototype.run.call(
+                    createWorkflow(),
+                    createEvent(),
+                    step,
+                ),
+            ).rejects.toBe(serialized)
+            expect(operation).toHaveBeenCalledTimes(4)
+            expect(mockSaveFailureReason).toHaveBeenCalledExactlyOnceWith(
+                stage,
+                {reason: "youtube_sign_in_required"},
+            )
+            expect(mockGetFailureReason).toHaveBeenCalledWith(stage)
+            expect(mockReportError).toHaveBeenCalledWith(
+                original.message,
+                original.name,
+            )
+            expect(console.error).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    event: EVENT.IMPORT.FAILED,
+                    reason: "youtube_sign_in_required",
+                    stage,
+                }),
+            )
+            expect(mockReportComplete).not.toHaveBeenCalled()
+        },
+    )
+
+    it("keeps the workflow failure when persistence and progress reporting fail", async () => {
+        const original = new YouTubeChallengeError()
+        mockInspectVideo.mockRejectedValueOnce(original)
+        mockSaveFailureReason.mockRejectedValueOnce(new Error("write failed"))
+        mockGetFailureReason.mockRejectedValueOnce(new Error("read failed"))
+        mockReportError.mockRejectedValueOnce(new Error("report failed"))
+        const step = createStep()
+        const serialized = new Error("opaque")
+        vi.mocked(step.do).mockImplementation(
+            async (name, _config, callback) => {
+                if (name !== "inspect video") return callback({attempt: 1})
+                await expect(callback({attempt: 4})).rejects.toBe(original)
+                throw serialized
+            },
+        )
+        await expect(
+            ImportWorkflow.prototype.run.call(
+                createWorkflow(),
+                createEvent(),
+                step,
+            ),
+        ).rejects.toBe(serialized)
+        expect(console.error).toHaveBeenCalledWith(
+            expect.objectContaining({
+                event: EVENT.IMPORT.FAILED,
+                reason: "unknown",
+            }),
+        )
+        expect(mockDestroySandbox).toHaveBeenCalledOnce()
     })
 
     it("runs and checkpoints each import phase", async () => {
