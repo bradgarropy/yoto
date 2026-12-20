@@ -2,6 +2,7 @@ import {DurableObject} from "cloudflare:workers"
 
 import type {YOUTUBE_CHALLENGE} from "~/lib/import"
 import type {ImportStreamEvent, ImportSuccess} from "~/lib/import"
+import type {ImportStage, StepFailure} from "~/lib/import-failure.server"
 import type {ImportProgress as ImportProgressState} from "~/lib/import-utils"
 
 type Subscriber = {
@@ -12,6 +13,24 @@ type Subscriber = {
 class ImportProgress extends DurableObject<Env> {
     private subscribers = new Set<Subscriber>()
     private encoder = new TextEncoder()
+
+    // Keep the failure separate from the public event until the step has failed.
+    async saveFailureReason(
+        stage: ImportStage,
+        failure: StepFailure,
+    ): Promise<void> {
+        await this.ctx.storage.put("stepFailure", {stage, failure})
+    }
+
+    async getFailureReason(stage?: ImportStage): Promise<StepFailure | null> {
+        const saved = await this.ctx.storage.get<{
+            stage: ImportStage
+            failure: StepFailure
+        }>("stepFailure")
+        if (!saved || (stage !== undefined && saved.stage !== stage))
+            return null
+        return saved.failure
+    }
 
     async reportProgress(progress: ImportProgressState): Promise<void> {
         await this.publish({type: "progress", ...progress})

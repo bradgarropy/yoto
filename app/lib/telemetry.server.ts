@@ -1,7 +1,11 @@
 import {logger} from "~/lib/logger.server"
 
 import type {AttemptStage} from "./import-attempt.server"
-import type {ImportFailureReason} from "./import-failure.server"
+import type {
+    ImportFailureReason,
+    ImportStage,
+    StepFailure,
+} from "./import-failure.server"
 import type {SandboxBuild} from "./sandbox-build.server"
 
 const EVENT = {
@@ -99,25 +103,11 @@ type ImportPayload = {
 }
 
 type ImportFailurePayload = ImportPayload & {
-    stage:
-        | "create_workflow"
-        | "inspect_video"
-        | "check_card_capacity"
-        | "process_audio"
-        | "update_card"
+    stage: "create_workflow" | ImportStage
     errorName: string
     build: SandboxBuild | null
     durationMs?: number
-} & (
-        | {
-              reason: "card_capacity_exceeded"
-              existingTrackCount: number
-              incomingTrackCount: number
-          }
-        | {
-              reason: Exclude<ImportFailureReason, "card_capacity_exceeded">
-          }
-    )
+} & (StepFailure | {reason: "workflow_creation_failed"})
 
 type TrackOperationPayload = DurationPayload & {
     cardId: string

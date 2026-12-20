@@ -41,6 +41,22 @@ const readEvent = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
 }
 
 describe("ImportProgress", () => {
+    it("stores the final reason separately and scopes workflow reads to its stage", async () => {
+        const {progress, get, put} = createProgress()
+        const failure = {reason: "youtube_sign_in_required"} as const
+        await progress.saveFailureReason("inspect_video", failure)
+        expect(put).toHaveBeenCalledExactlyOnceWith("stepFailure", {
+            stage: "inspect_video",
+            failure,
+        })
+        get.mockResolvedValue(put.mock.calls[0][1])
+        expect(await progress.getFailureReason("inspect_video")).toEqual(
+            failure,
+        )
+        expect(await progress.getFailureReason("process_audio")).toBeNull()
+        expect(await progress.getFailureReason()).toEqual(failure)
+    })
+
     it("sends a terminal challenge event and closes the stream", async () => {
         const {progress} = createProgress()
         const response = await progress.fetch(

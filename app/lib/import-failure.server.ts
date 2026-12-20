@@ -21,6 +21,25 @@ export const failureMessages = {
 
 export type ImportFailureReason = keyof typeof failureMessages
 
+export type ImportStage =
+    | "inspect_video"
+    | "check_card_capacity"
+    | "process_audio"
+    | "update_card"
+
+export type StepFailure =
+    | {
+          reason: "card_capacity_exceeded"
+          existingTrackCount: number
+          incomingTrackCount: number
+      }
+    | {
+          reason: Exclude<
+              ImportFailureReason,
+              "card_capacity_exceeded" | "workflow_creation_failed"
+          >
+      }
+
 // The workflow runtime may serialize an Error across a step boundary.
 export class ImportFailure extends Error {
     constructor(
@@ -38,9 +57,14 @@ function isReason(name: string): name is ImportFailureReason {
 
 export function failureReason(
     name: string,
-): Exclude<ImportFailureReason, "card_capacity_exceeded"> {
+): Exclude<
+    ImportFailureReason,
+    "card_capacity_exceeded" | "workflow_creation_failed"
+> {
     if (name === YOUTUBE_CHALLENGE) return "youtube_sign_in_required"
-    return isReason(name) && name !== "card_capacity_exceeded"
+    return isReason(name) &&
+        name !== "card_capacity_exceeded" &&
+        name !== "workflow_creation_failed"
         ? name
         : "unknown"
 }

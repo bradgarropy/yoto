@@ -20,18 +20,34 @@ import {
 } from "~/lib/import.server"
 import {currentAttempt, recordAttempt} from "~/lib/import-attempt.server"
 import {readImportCredential} from "~/lib/import-credential.server"
-import {failureMessages, failureReason} from "~/lib/import-failure.server"
+import {
+    failureMessages,
+    failureReason,
+    type ImportStage,
+    type StepFailure,
+} from "~/lib/import-failure.server"
 import {logger} from "~/lib/logger.server"
 import {destroySandbox} from "~/lib/sandbox.server"
 import {readSandboxBuild} from "~/lib/sandbox-build.server"
 import {EVENT, telemetry} from "~/lib/telemetry.server"
 import {getCanonicalYouTubeUrl, getYouTubeUrlType} from "~/lib/youtube"
 
-type ImportStage =
-    | "inspect_video"
-    | "check_card_capacity"
-    | "process_audio"
-    | "update_card"
+const retryLimits: Record<ImportStage, number> = {
+    inspect_video: 3,
+    check_card_capacity: 0,
+    process_audio: 3,
+    update_card: 0,
+}
+
+function classifyStepFailure(error: unknown): StepFailure {
+    if (error instanceof CardCapacityError)
+        return {
+            reason: "card_capacity_exceeded",
+            existingTrackCount: error.existingTrackCount,
+            incomingTrackCount: error.incomingTrackCount,
+        }
+    return {reason: failureReason(error instanceof Error ? error.name : "")}
+}
 
 class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
     override async run(
@@ -95,13 +111,35 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 () => readSandboxBuild(this.env, sandboxId),
             )
             .catch(() => null)
+        const saveFinalFailure = async (attempt: number, error: unknown) => {
+            // Attempts start at one. A retry can still change the outcome.
+            if (attempt <= retryLimits[stage]) return
+            const failure = classifyStepFailure(error)
+            if (failure.reason === "unknown") return
+            try {
+                await progress.saveFailureReason(stage, failure)
+            } catch {
+                logger.warn({
+                    message: "import.failure.save_failed",
+                    importId: cardImport.id,
+                    stage,
+                })
+            }
+        }
+
         const trackStep =
             <T>(operation: () => Promise<T>) =>
-            ({attempt}: {attempt: number}) =>
-                currentAttempt.run(
-                    {importId: cardImport.id, build, attempt},
-                    () => recordAttempt(stage, operation),
-                )
+            async ({attempt}: {attempt: number}) => {
+                try {
+                    return await currentAttempt.run(
+                        {importId: cardImport.id, build, attempt},
+                        () => recordAttempt(stage, operation),
+                    )
+                } catch (error) {
+                    await saveFinalFailure(attempt, error)
+                    throw error
+                }
+            }
 
         try {
             stage = "inspect_video"
@@ -109,7 +147,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 "inspect video",
                 {
                     retries: {
-                        limit: 3,
+                        limit: retryLimits.inspect_video,
                         delay: "5 seconds",
                         backoff: "exponential",
                     },
@@ -131,7 +169,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
             await step.do(
                 "check card capacity",
                 {
-                    retries: {limit: 0, delay: 0},
+                    retries: {limit: retryLimits.check_card_capacity, delay: 0},
                     timeout: "1 minute",
                 },
                 trackStep(async () => {
@@ -145,7 +183,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 "process audio",
                 {
                     retries: {
-                        limit: 3,
+                        limit: retryLimits.process_audio,
                         delay: "10 seconds",
                         backoff: "exponential",
                     },
@@ -167,7 +205,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
             const result = await step.do(
                 "update card",
                 {
-                    retries: {limit: 0, delay: 0},
+                    retries: {limit: retryLimits.update_card, delay: 0},
                     timeout: "5 minutes",
                 },
                 trackStep(async () => {
@@ -206,17 +244,36 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 ...completedResult,
             }
         } catch (error) {
-            const reason = failureReason(
-                error instanceof Error ? error.name : "",
-            )
+            let failure = classifyStepFailure(error)
+            if (failure.reason === "unknown") {
+                try {
+                    failure =
+                        (await progress.getFailureReason(stage)) ?? failure
+                } catch {
+                    logger.warn({
+                        message: "import.failure.read_failed",
+                        importId: cardImport.id,
+                        stage,
+                    })
+                }
+            }
             const message =
-                error instanceof CardCapacityError
-                    ? error.message
-                    : failureMessages[reason]
-            if (error instanceof Error && error.name === YOUTUBE_CHALLENGE) {
-                await progress.reportError(message, YOUTUBE_CHALLENGE)
-            } else {
-                await progress.reportError(message)
+                failure.reason === "card_capacity_exceeded"
+                    ? new CardCapacityError(
+                          failure.existingTrackCount,
+                          failure.incomingTrackCount,
+                      ).message
+                    : failureMessages[failure.reason]
+            try {
+                if (failure.reason === "youtube_sign_in_required")
+                    await progress.reportError(message, YOUTUBE_CHALLENGE)
+                else await progress.reportError(message)
+            } catch {
+                logger.warn({
+                    message: "import.failure.report_failed",
+                    importId: cardImport.id,
+                    stage,
+                })
             }
             const failureContext = {
                 ...telemetryContext,
@@ -226,17 +283,15 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 durationMs: Date.now() - startedAt,
             }
 
-            if (error instanceof CardCapacityError) {
+            if (failure.reason === "card_capacity_exceeded") {
                 telemetry.warn(EVENT.IMPORT.FAILED, {
                     ...failureContext,
-                    reason: "card_capacity_exceeded",
-                    existingTrackCount: error.existingTrackCount,
-                    incomingTrackCount: error.incomingTrackCount,
+                    ...failure,
                 })
             } else {
                 telemetry.error(EVENT.IMPORT.FAILED, {
                     ...failureContext,
-                    reason,
+                    ...failure,
                 })
             }
             throw error
