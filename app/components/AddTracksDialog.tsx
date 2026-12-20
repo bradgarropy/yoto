@@ -14,6 +14,7 @@ import {
 import {Input} from "~/components/ui/input"
 import {Label} from "~/components/ui/label"
 import {Progress} from "~/components/ui/progress"
+import {YOUTUBE_CHALLENGE} from "~/lib/import"
 import {getProgressPercent, type ImportProgress} from "~/lib/import-utils"
 import {getYouTubeUrlType, isYouTubeMix} from "~/lib/youtube"
 
@@ -27,7 +28,7 @@ type ImportState =
           message: string
           description?: string
       }
-    | {status: "error"; error: string}
+    | {status: "error"; error: string; code?: string}
 
 const getProgressMessage = (progress: ImportProgress | null): string => {
     if (!progress || progress.phase === "preparing") {
@@ -65,6 +66,7 @@ const AddTracksDialog = ({
     const isVideoUrl = getYouTubeUrlType(youtubeUrl) === "video"
 
     const handleYoutubeUrlChange = (value: string) => {
+        if (importState.status === "error") setImportState({status: "idle"})
         setYoutubeUrl(value)
 
         if (getYouTubeUrlType(value) !== "video") {
@@ -130,7 +132,11 @@ const AddTracksDialog = ({
                     setSplitByChapters(false)
                     revalidator.revalidate()
                 } else if (data.type === "error") {
-                    setImportState({status: "error", error: data.error})
+                    setImportState({
+                        status: "error",
+                        error: data.error,
+                        code: data.code,
+                    })
                     eventSource.close()
                 } else {
                     // Unexpected payload shape or type
@@ -182,6 +188,7 @@ const AddTracksDialog = ({
             )
             return () => clearTimeout(timer)
         } else if (importState.status === "error") {
+            if (importState.code === YOUTUBE_CHALLENGE) return
             toast.error(importState.error)
             // Reset to idle after showing toast
             const timer = setTimeout(
@@ -203,6 +210,7 @@ const AddTracksDialog = ({
     // Block closing the dialog while importing
     const handleOpenChange = (newOpen: boolean) => {
         if (!newOpen && isImporting) return
+        if (!newOpen) setImportState({status: "idle"})
         onOpenChange(newOpen)
     }
 
@@ -261,6 +269,12 @@ const AddTracksDialog = ({
                         Import
                     </Button>
 
+                    {importState.status === "error" &&
+                        importState.code === YOUTUBE_CHALLENGE && (
+                            <p role="alert" className="text-sm">
+                                {importState.error}
+                            </p>
+                        )}
                     {isImporting && (
                         <div className="space-y-2">
                             <Progress value={getProgressPercent(progress)} />

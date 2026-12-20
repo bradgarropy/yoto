@@ -1,4 +1,6 @@
-FROM docker.io/cloudflare/sandbox:0.10.3-python
+ARG SANDBOX_VERSION=0.10.3-python
+FROM docker.io/cloudflare/sandbox:${SANDBOX_VERSION}
+ARG SANDBOX_VERSION
 
 ENV PATH="/usr/local/python/bin:${PATH}"
 
@@ -21,5 +23,21 @@ RUN apt-get update && \
     apt-get remove -y xz-utils unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* && \
     chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe
 
-# Verify installations
-RUN python3 --version && yt-dlp --version && deno --version && ffmpeg -version | head -1
+# Record the installed binaries once, including a build ID shared by cached images.
+RUN python3 - <<'PYTHON'
+import json, os, subprocess, uuid
+
+def version(*command):
+    return subprocess.check_output(command, text=True).splitlines()[0]
+
+build = {
+    "buildId": str(uuid.uuid4()),
+    "sandboxVersion": os.environ["SANDBOX_VERSION"],
+    "ytDlpVersion": version("yt-dlp", "--version"),
+    "denoVersion": version("deno", "--version").split()[1],
+    "ffmpegVersion": version("ffmpeg", "-version").split()[2],
+}
+with open("/opt/yoto-build.json", "w") as manifest:
+    json.dump(build, manifest)
+print(json.dumps(build))
+PYTHON

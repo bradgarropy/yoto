@@ -1,5 +1,6 @@
 import {DurableObject} from "cloudflare:workers"
 
+import type {YOUTUBE_CHALLENGE} from "~/lib/import"
 import type {ImportStreamEvent, ImportSuccess} from "~/lib/import"
 import type {ImportProgress as ImportProgressState} from "~/lib/import-utils"
 
@@ -27,8 +28,11 @@ class ImportProgress extends DurableObject<Env> {
         })
     }
 
-    async reportError(error: string): Promise<void> {
-        await this.publish({type: "error", error})
+    async reportError(
+        error: string,
+        code?: typeof YOUTUBE_CHALLENGE,
+    ): Promise<void> {
+        await this.publish({type: "error", error, ...(code && {code})})
     }
 
     async fetch(request: Request): Promise<Response> {

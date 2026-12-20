@@ -4,6 +4,9 @@ import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import {createMockEnv} from "~/tests/mocks"
 
+import {currentAttempt} from "./import-attempt.server"
+import {readSandboxBuild} from "./sandbox-build.server"
+
 const mockExec = vi.fn()
 const mockDestroy = vi.fn()
 const mockLoggerInfo = vi.fn()
@@ -102,13 +105,116 @@ beforeEach(() => {
     vi.clearAllMocks()
 })
 
+describe("sandbox build", () => {
+    it("keeps only known metadata", async () => {
+        const build = {
+            buildId: "c9855761-4458-40ab-89fd-3dd71cc6c938",
+            ytDlpVersion: "2026.12.14",
+            denoVersion: "2.9.9",
+            ffmpegVersion: "N-123",
+            sandboxVersion: "0.10.3-python",
+        }
+        mockExec.mockResolvedValueOnce(
+            successfulCommand(JSON.stringify({...build, secret: "redact"})),
+        )
+        expect(await readSandboxBuild(mockEnv, sandboxId)).toEqual(build)
+    })
+    it("tolerates absent and malformed manifests", async () => {
+        mockExec
+            .mockRejectedValueOnce(new Error("offline"))
+            .mockResolvedValueOnce(successfulCommand("{}"))
+        expect(await readSandboxBuild(mockEnv, sandboxId)).toBeNull()
+        expect(await readSandboxBuild(mockEnv, sandboxId)).toBeNull()
+    })
+})
+describe("extractor failures", () => {
+    it.each([
+        ["Requested format is not available", "youtube_format_unavailable"],
+        ["Private video", "youtube_video_unavailable"],
+    ])("classifies %s", async (stderr, name) => {
+        mockExec.mockResolvedValueOnce({success: false, stderr})
+        await expect(
+            getPlaylistInfo(mockEnv, sandboxId, sourceTrack.url),
+        ).rejects.toMatchObject({name})
+    })
+    it("distinguishes sandbox transport failures", async () => {
+        mockExec.mockRejectedValueOnce(new Error("offline"))
+        await expect(
+            getPlaylistInfo(mockEnv, sandboxId, sourceTrack.url),
+        ).rejects.toMatchObject({name: "sandbox_failed"})
+    })
+
+    it.each([sourceTrack.url, "https://www.youtube.com/playlist?list=abc"])(
+        "recognizes challenges inspecting %s",
+        async url => {
+            mockExec.mockResolvedValueOnce({
+                success: false,
+                stderr: "ERROR: Sign in to confirm you’re not a bot. --cookies secret",
+            })
+            await expect(
+                getPlaylistInfo(mockEnv, sandboxId, url),
+            ).rejects.toMatchObject({
+                name: "YouTubeChallengeError",
+                message: expect.not.stringContaining("secret"),
+            })
+        },
+    )
+
+    it("preserves the challenge even if partial download cleanup fails", async () => {
+        mockExec
+            .mockResolvedValueOnce(successfulCommand())
+            .mockRejectedValueOnce(
+                new Error(
+                    "Sign in to confirm you're not a bot. --cookies secret",
+                ),
+            )
+            .mockRejectedValueOnce(new Error("cleanup failed"))
+        await expect(
+            downloadVideo(mockEnv, sandboxId, sourceTrack),
+        ).rejects.toMatchObject({
+            name: "YouTubeChallengeError",
+            message: expect.not.stringContaining("secret"),
+        })
+        expect(mockExec).toHaveBeenCalledTimes(3)
+    })
+
+    it("keeps other sign-in errors distinct and private", async () => {
+        mockExec.mockResolvedValueOnce({
+            success: false,
+            stderr: "Sign in to confirm your age. --cookies secret",
+        })
+        await expect(
+            getPlaylistInfo(mockEnv, sandboxId, sourceTrack.url),
+        ).rejects.toEqual(new Error("Failed to get video info"))
+    })
+})
+
 describe("downloadVideo", () => {
     it("downloads audio into the sandbox", async () => {
         mockExec
             .mockResolvedValueOnce(successfulCommand())
             .mockResolvedValueOnce(successfulCommand())
 
-        const result = await downloadVideo(mockEnv, sandboxId, sourceTrack)
+        const result = await currentAttempt.run(
+            {importId: "test", attempt: 2, build: null},
+            () =>
+                downloadVideo(
+                    mockEnv,
+                    sandboxId,
+                    sourceTrack,
+                    sourceTrack.id,
+                    3,
+                ),
+        )
+        expect(mockLoggerInfo).toHaveBeenCalledWith(
+            expect.objectContaining({
+                event: "import.attempt",
+                stage: "download",
+                itemIndex: 3,
+                attempt: 2,
+                outcome: "success",
+            }),
+        )
 
         expect(result).toEqual({
             path: "/tmp/video-1.m4a",
@@ -145,7 +251,7 @@ describe("downloadVideo", () => {
 
         await expect(
             downloadVideo(mockEnv, sandboxId, sourceTrack),
-        ).rejects.toThrow("Failed to download Test Track: download failed")
+        ).rejects.toThrow("Failed to download audio from YouTube")
         expect(mockExec).toHaveBeenLastCalledWith(
             "rm -f '/tmp/video-1.m4a' '/tmp/video-1.m4a'.part",
         )
@@ -392,7 +498,7 @@ describe("prepareTrack", () => {
 
         await expect(
             prepareTrack(mockEnv, sandboxId, sourceTrack),
-        ).rejects.toThrow("Failed to download Test Track: download failed")
+        ).rejects.toThrow("Failed to download audio from YouTube")
         expect(mockExec).toHaveBeenLastCalledWith(
             "rm -f '/tmp/video-1.m4a' '/tmp/video-1.m4a'.part",
         )
@@ -808,7 +914,7 @@ describe("uploadTrack", () => {
                 track,
                 "https://uploads.example.com/audio",
             ),
-        ).rejects.toThrow("Failed to upload video-1.m4a: HTTP 403")
+        ).rejects.toThrow("The audio upload to Yoto failed.")
     })
 })
 

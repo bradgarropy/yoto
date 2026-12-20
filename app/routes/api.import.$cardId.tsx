@@ -85,6 +85,7 @@ export async function loader({params, request, context}: Route.LoaderArgs) {
             ...importLogContext,
             stage: "create_workflow",
             reason: "workflow_creation_failed",
+            build: null,
             errorName: error instanceof Error ? error.name : "UnknownError",
         })
         return Response.json({error: "Unable to start import"}, {status: 500})

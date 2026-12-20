@@ -1,5 +1,16 @@
+import {YOUTUBE_CHALLENGE} from "./import"
+import {failureMessages} from "./import-failure.server"
+
 // YouTube URL parsing utilities and types
 // Note: Actual yt-dlp operations moved to sandbox (workers/app.ts)
+
+export class YouTubeChallengeError extends Error {
+    override readonly name = YOUTUBE_CHALLENGE
+
+    constructor() {
+        super(failureMessages.youtube_sign_in_required)
+    }
+}
 
 // Types
 type YouTubeChapter = {

@@ -60,6 +60,21 @@ describe("api/imports/:importId loader", () => {
         expect(mockGetWorkflow).not.toHaveBeenCalled()
     })
 
+    it("redacts workflow diagnostics from status responses", async () => {
+        mockStatus.mockResolvedValue({
+            status: "errored",
+            error: {name: "Error", message: "--cookies secret"},
+        })
+        const {args} = createLoaderArgs()
+        const response = await loader(args)
+        await expect(response.json()).resolves.toMatchObject({
+            error: {
+                name: "unknown",
+                message: "The import failed. Please try again later.",
+            },
+        })
+    })
+
     it("returns the workflow instance status", async () => {
         mockStatus.mockResolvedValue({
             status: "complete",

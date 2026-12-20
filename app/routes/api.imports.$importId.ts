@@ -1,5 +1,6 @@
 import {isAuthenticated} from "~/lib/auth.server"
 import {cloudflareContext} from "~/lib/cloudflare-context"
+import {failureMessages, failureReason} from "~/lib/import-failure.server"
 import {logger} from "~/lib/logger.server"
 
 import type {Route} from "./+types/api.imports.$importId"
@@ -18,10 +19,15 @@ export async function loader({params, request, context}: Route.LoaderArgs) {
         const instance = await env.IMPORT_WORKFLOW.get(importId)
         const instanceStatus = await instance.status()
 
+        const reason = instanceStatus.error
+            ? failureReason(instanceStatus.error.name)
+            : null
         return Response.json({
             importId,
             status: instanceStatus.status,
-            error: instanceStatus.error ?? null,
+            error: reason
+                ? {name: reason, message: failureMessages[reason]}
+                : null,
             output: instanceStatus.output ?? null,
         })
     } catch (error) {

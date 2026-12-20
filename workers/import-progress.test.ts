@@ -1,6 +1,7 @@
 import {describe, expect, it, vi} from "vitest"
 
 import type {ImportProgress as ImportProgressState} from "~/lib/import-utils"
+import {YouTubeChallengeError} from "~/lib/youtube.server"
 import {createMockEnv} from "~/tests/mocks"
 
 vi.mock("cloudflare:workers", () => ({
@@ -40,6 +41,25 @@ const readEvent = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
 }
 
 describe("ImportProgress", () => {
+    it("sends a terminal challenge event and closes the stream", async () => {
+        const {progress} = createProgress()
+        const response = await progress.fetch(
+            new Request("https://example.com/events", {
+                headers: {"X-Import-Id": "import-1"},
+            }),
+        )
+        const reader = response.body!.getReader()
+        await readEvent(reader)
+        const failure = new YouTubeChallengeError()
+        await progress.reportError(failure.message, failure.name)
+        expect(await readEvent(reader)).toEqual({
+            type: "error",
+            code: "YouTubeChallengeError",
+            error: expect.stringContaining("try the same link again later"),
+        })
+        expect(await readEvent(reader)).toBeNull()
+    })
+
     it("persists reported progress", async () => {
         const {progress, put} = createProgress()
         const update: ImportProgressState = {
