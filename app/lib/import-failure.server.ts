@@ -21,6 +21,26 @@ export const failureMessages = {
 
 export type ImportFailureReason = keyof typeof failureMessages
 
+export function shouldRetryImport(
+    reason: ImportFailureReason,
+    attempt: number,
+) {
+    switch (reason) {
+        case "youtube_sign_in_required":
+            return attempt < 2
+        case "youtube_invalid_url":
+        case "youtube_video_unavailable":
+        case "youtube_format_unavailable":
+        case "audio_duration_exceeded":
+        case "audio_size_exceeded":
+        case "card_capacity_exceeded":
+        case "workflow_creation_failed":
+            return false
+        default:
+            return true
+    }
+}
+
 export type ImportStage =
     | "inspect_video"
     | "check_card_capacity"

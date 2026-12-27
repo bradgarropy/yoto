@@ -3,6 +3,7 @@ import {
     type WorkflowEvent,
     type WorkflowStep,
 } from "cloudflare:workers"
+import {NonRetryableError} from "cloudflare:workflows"
 
 import {getYotoSdk} from "~/lib/auth.server"
 import {
@@ -24,6 +25,7 @@ import {
     failureMessages,
     failureReason,
     type ImportStage,
+    shouldRetryImport,
     type StepFailure,
 } from "~/lib/import-failure.server"
 import {logger} from "~/lib/logger.server"
@@ -111,10 +113,7 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                 () => readSandboxBuild(this.env, sandboxId),
             )
             .catch(() => null)
-        const saveFinalFailure = async (attempt: number, error: unknown) => {
-            // Attempts start at one. A retry can still change the outcome.
-            if (attempt <= retryLimits[stage]) return
-            const failure = classifyStepFailure(error)
+        const saveFinalFailure = async (failure: StepFailure) => {
             if (failure.reason === "unknown") return
             try {
                 await progress.saveFailureReason(stage, failure)
@@ -136,7 +135,17 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                         () => recordAttempt(stage, operation),
                     )
                 } catch (error) {
-                    await saveFinalFailure(attempt, error)
+                    const failure = classifyStepFailure(error)
+                    const retry = shouldRetryImport(failure.reason, attempt)
+                    if (!retry || attempt > retryLimits[stage]) {
+                        await saveFinalFailure(failure)
+                    }
+                    if (!retry) {
+                        throw new NonRetryableError(
+                            failureMessages[failure.reason],
+                            failure.reason,
+                        )
+                    }
                     throw error
                 }
             }
