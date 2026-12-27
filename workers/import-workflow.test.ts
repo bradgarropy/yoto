@@ -1,6 +1,8 @@
+import {NonRetryableError} from "cloudflare:workflows"
 import {beforeEach, describe, expect, it, vi} from "vitest"
 
 import type {ImportWorkflowParams} from "~/lib/import"
+import {ImportFailure} from "~/lib/import-failure.server"
 import {EVENT} from "~/lib/telemetry.server"
 import {YouTubeChallengeError} from "~/lib/youtube.server"
 import {createMockEnv} from "~/tests/mocks"
@@ -47,6 +49,15 @@ const {MockCardCapacityError} = vi.hoisted(() => ({
 
 vi.mock("cloudflare:workers", () => ({
     WorkflowEntrypoint: class {},
+}))
+
+vi.mock("cloudflare:workflows", () => ({
+    NonRetryableError: class extends Error {
+        constructor(message: string, name = "NonRetryableError") {
+            super(message)
+            this.name = name
+        }
+    },
 }))
 
 vi.mock("~/lib/auth.server", () => ({
@@ -121,6 +132,22 @@ const createStep = () =>
         do: vi.fn((_name, _config, callback) => callback({attempt: 1})),
     }) as unknown as Parameters<ImportWorkflow["run"]>[1]
 
+const createRetryingStep = () => {
+    const step = createStep()
+    vi.mocked(step.do).mockImplementation(async (_name, config, callback) => {
+        const attempts = 1 + (config.retries?.limit ?? 0)
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+            try {
+                return await callback({attempt})
+            } catch (error) {
+                if (error instanceof NonRetryableError || attempt === attempts)
+                    throw error
+            }
+        }
+    })
+    return step
+}
+
 describe("ImportWorkflow", () => {
     beforeEach(() => {
         vi.clearAllMocks()
@@ -133,7 +160,9 @@ describe("ImportWorkflow", () => {
         mockDestroySandbox.mockResolvedValue(undefined)
         mockCheckCardCapacity.mockResolvedValue(undefined)
         mockSaveFailureReason.mockResolvedValue(undefined)
-        mockGetFailureReason.mockResolvedValue(null)
+        mockGetFailureReason.mockImplementation(
+            async () => mockSaveFailureReason.mock.calls.at(-1)?.[1] ?? null,
+        )
         mockGetProgress.mockReturnValue({
             saveFailureReason: mockSaveFailureReason,
             getFailureReason: mockGetFailureReason,
@@ -147,6 +176,96 @@ describe("ImportWorkflow", () => {
         mockReadImportCredential.mockResolvedValue("access-token")
         mockUpdateCard.mockResolvedValue(importResult)
     })
+
+    it.each(["inspect_video", "process_audio"] as const)(
+        "stops repeated challenges in %s after one retry and cleans up",
+        async stage => {
+            const operation =
+                stage === "inspect_video" ? mockInspectVideo : mockProcessAudio
+            operation.mockRejectedValue(new YouTubeChallengeError())
+            await expect(
+                ImportWorkflow.prototype.run.call(
+                    createWorkflow(),
+                    createEvent(),
+                    createRetryingStep(),
+                ),
+            ).rejects.toBeInstanceOf(NonRetryableError)
+            expect(operation).toHaveBeenCalledTimes(2)
+            expect(mockSaveFailureReason).toHaveBeenCalledExactlyOnceWith(
+                stage,
+                {
+                    reason: "youtube_sign_in_required",
+                },
+            )
+            expect(mockReportError).toHaveBeenCalledWith(
+                expect.any(String),
+                "YouTubeChallengeError",
+            )
+            expect(mockUpdateCard).not.toHaveBeenCalled()
+            expect(mockDestroySandbox).toHaveBeenCalledOnce()
+        },
+    )
+
+    it.each([
+        "youtube_invalid_url",
+        "youtube_video_unavailable",
+        "youtube_format_unavailable",
+        "audio_duration_exceeded",
+        "audio_size_exceeded",
+    ] as const)("does not retry permanent failure %s", async reason => {
+        mockProcessAudio.mockRejectedValue(new ImportFailure(reason))
+        await expect(
+            ImportWorkflow.prototype.run.call(
+                createWorkflow(),
+                createEvent(),
+                createRetryingStep(),
+            ),
+        ).rejects.toBeInstanceOf(NonRetryableError)
+        expect(mockProcessAudio).toHaveBeenCalledOnce()
+        expect(mockSaveFailureReason).toHaveBeenCalledExactlyOnceWith(
+            "process_audio",
+            {reason},
+        )
+        expect(mockUpdateCard).not.toHaveBeenCalled()
+        expect(mockDestroySandbox).toHaveBeenCalledOnce()
+    })
+
+    it("allows a delayed challenge retry to complete", async () => {
+        mockInspectVideo.mockRejectedValueOnce(new YouTubeChallengeError())
+        const step = createRetryingStep()
+        await expect(
+            ImportWorkflow.prototype.run.call(
+                createWorkflow(),
+                createEvent(),
+                step,
+            ),
+        ).resolves.toEqual({importId: cardImport.id, ...importResult})
+        expect(mockInspectVideo).toHaveBeenCalledTimes(2)
+        expect(mockSaveFailureReason).not.toHaveBeenCalled()
+        expect(step.do).toHaveBeenCalledWith(
+            "inspect video",
+            expect.objectContaining({
+                retries: {limit: 3, delay: "5 seconds", backoff: "exponential"},
+            }),
+            expect.any(Function),
+        )
+    })
+
+    it.each(["sandbox_failed", "yoto_upload_failed", "unknown"] as const)(
+        "keeps all retries for %s failures",
+        async reason => {
+            mockProcessAudio.mockRejectedValue(new ImportFailure(reason))
+            await expect(
+                ImportWorkflow.prototype.run.call(
+                    createWorkflow(),
+                    createEvent(),
+                    createRetryingStep(),
+                ),
+            ).rejects.toBeInstanceOf(ImportFailure)
+            expect(mockProcessAudio).toHaveBeenCalledTimes(4)
+            expect(mockDestroySandbox).toHaveBeenCalledOnce()
+        },
+    )
 
     it("records failed and recovered workflow attempts separately without diagnostics", async () => {
         const step = createStep()
@@ -203,14 +322,17 @@ describe("ImportWorkflow", () => {
                 async (name, config, callback) => {
                     if (name !== stage.replace("_", " "))
                         return callback({attempt: 1})
-                    for (
-                        let attempt = 1;
-                        attempt <= 1 + (config.retries?.limit ?? 0);
-                        attempt++
-                    ) {
-                        await expect(callback({attempt})).rejects.toBe(original)
+                    for (let attempt = 1; attempt <= 2; attempt++) {
+                        await expect(callback({attempt})).rejects.toMatchObject(
+                            {
+                                name:
+                                    attempt === 1
+                                        ? original.name
+                                        : "youtube_sign_in_required",
+                            },
+                        )
                         expect(mockSaveFailureReason).toHaveBeenCalledTimes(
-                            attempt === 4 ? 1 : 0,
+                            attempt === 2 ? 1 : 0,
                         )
                     }
                     throw serialized
@@ -226,7 +348,7 @@ describe("ImportWorkflow", () => {
                     step,
                 ),
             ).rejects.toBe(serialized)
-            expect(operation).toHaveBeenCalledTimes(4)
+            expect(operation).toHaveBeenCalledTimes(2)
             expect(mockSaveFailureReason).toHaveBeenCalledExactlyOnceWith(
                 stage,
                 {reason: "youtube_sign_in_required"},
@@ -258,7 +380,9 @@ describe("ImportWorkflow", () => {
         vi.mocked(step.do).mockImplementation(
             async (name, _config, callback) => {
                 if (name !== "inspect video") return callback({attempt: 1})
-                await expect(callback({attempt: 4})).rejects.toBe(original)
+                await expect(callback({attempt: 2})).rejects.toMatchObject({
+                    name: "youtube_sign_in_required",
+                })
                 throw serialized
             },
         )
@@ -556,7 +680,7 @@ describe("ImportWorkflow", () => {
                 level: "warn",
                 stage: "check_card_capacity",
                 reason: "card_capacity_exceeded",
-                errorName: "CardCapacityError",
+                errorName: "card_capacity_exceeded",
                 existingTrackCount: 100,
                 incomingTrackCount: 1,
             }),

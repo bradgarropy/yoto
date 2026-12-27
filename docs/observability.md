@@ -34,6 +34,25 @@ logger.info({
 Cloudflare and Sandbox SDK logs are emitted by dependencies and do not pass
 through the application logger.
 
+### Import Retries
+
+[Import failure policy](../app/lib/import-failure.server.ts) controls whether
+the [Workflow](../workers/import-workflow.ts) retries a failed step:
+
+- Bot challenges can use the first step retry (5 seconds for inspection,
+  10 seconds for audio processing). A challenge on step attempt 2 or later
+  stops retries, even if an earlier attempt failed for a different reason.
+- Invalid URLs, unavailable videos or formats, and duration, size, or card
+  capacity limits stop immediately.
+- Sandbox, upload, and unclassified failures retain the existing maximum of
+  three retries with exponential backoff for inspection and audio processing.
+- Card capacity checks and card updates remain non-retrying. Cleanup retains
+  its own retries and runs after both successful and failed imports.
+
+Attempt events retain the original failure reason before the Workflow stops
+retries. Terminal reasons are saved before crossing the Workflow step boundary
+so serialized errors can still be reported accurately.
+
 ### Telemetry
 
 [app/lib/telemetry.server.ts](../app/lib/telemetry.server.ts) defines typed
