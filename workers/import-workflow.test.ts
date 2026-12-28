@@ -140,7 +140,13 @@ const createRetryingStep = () => {
             try {
                 return await callback({attempt})
             } catch (error) {
-                if (error instanceof NonRetryableError || attempt === attempts)
+                // Workflows checks the error signal across the step boundary.
+                if (
+                    (error instanceof Error &&
+                        (error.name === "NonRetryableError" ||
+                            error.message.startsWith("NonRetryableError"))) ||
+                    attempt === attempts
+                )
                     throw error
             }
         }
@@ -328,7 +334,7 @@ describe("ImportWorkflow", () => {
                                 name:
                                     attempt === 1
                                         ? original.name
-                                        : "youtube_sign_in_required",
+                                        : "NonRetryableError",
                             },
                         )
                         expect(mockSaveFailureReason).toHaveBeenCalledTimes(
@@ -381,7 +387,7 @@ describe("ImportWorkflow", () => {
             async (name, _config, callback) => {
                 if (name !== "inspect video") return callback({attempt: 1})
                 await expect(callback({attempt: 2})).rejects.toMatchObject({
-                    name: "youtube_sign_in_required",
+                    name: "NonRetryableError",
                 })
                 throw serialized
             },
@@ -680,7 +686,7 @@ describe("ImportWorkflow", () => {
                 level: "warn",
                 stage: "check_card_capacity",
                 reason: "card_capacity_exceeded",
-                errorName: "card_capacity_exceeded",
+                errorName: "NonRetryableError",
                 existingTrackCount: 100,
                 incomingTrackCount: 1,
             }),

@@ -141,9 +141,10 @@ class ImportWorkflow extends WorkflowEntrypoint<Env, ImportWorkflowParams> {
                         await saveFinalFailure(failure)
                     }
                     if (!retry) {
+                        // Keep the default error name so Workflows stops retrying.
+                        // The specific reason is saved separately above.
                         throw new NonRetryableError(
                             failureMessages[failure.reason],
-                            failure.reason,
                         )
                     }
                     throw error
